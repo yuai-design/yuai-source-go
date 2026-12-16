@@ -38,6 +38,7 @@ extern void yuai_bytes_free(uint8_t* ptr, size_t len);
 */
 import "C"
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -325,6 +326,173 @@ func (h *Host) Snapshot() ([]byte, error) {
 	}
 	defer C.yuai_bytes_free(ptr, outLen)
 	return C.GoBytes(unsafe.Pointer(ptr), C.int(outLen)), nil
+}
+
+// HandoffEnvelope is the `yuai-wire/v1` server-to-client VM handoff payload.
+type HandoffEnvelope struct {
+	Version    int    `json:"version"`
+	BundleURL  string `json:"bundle_url"`
+	BundleHash string `json:"bundle_hash,omitempty"`
+	Snapshot   string `json:"snapshot"`
+	BridgeURL  string `json:"bridge_url"`
+	Mode       string `json:"mode"`
+}
+
+// BridgeRequest represents a single `yuai-wire/v1` Source Bridge request.
+type BridgeRequest struct {
+	Op        string         `json:"op"`
+	DemandID  string         `json:"demand_id,omitempty"`
+	Kind      string         `json:"kind,omitempty"`
+	CommandID uint32         `json:"command_id,omitempty"`
+	Source    string         `json:"source,omitempty"`
+	Query     string         `json:"query,omitempty"`
+	Command   string         `json:"command,omitempty"`
+	Args      map[string]any `json:"args,omitempty"`
+}
+
+// BridgeBatchRequest wraps a batch of `BridgeRequest` items.
+type BridgeBatchRequest struct {
+	Requests []BridgeRequest `json:"requests"`
+}
+
+// BridgeResponse represents a single `yuai-wire/v1` Source Bridge response event.
+type BridgeResponse struct {
+	Type      string `json:"type"`
+	DemandID  string `json:"demand_id,omitempty"`
+	CommandID uint32 `json:"command_id,omitempty"`
+	Ok        bool   `json:"ok"`
+	Value     any    `json:"value"`
+}
+
+// BridgeBatchResponse wraps a batch of `BridgeResponse` items.
+type BridgeBatchResponse struct {
+	Responses []BridgeResponse `json:"responses"`
+}
+
+// Handoff snapshots the VM, signs it with HMAC-SHA256, base64-encodes it, and
+// returns a `yuai-wire/v1` HandoffEnvelope.
+func (h *Host) Handoff(secret []byte, bundleURL, bridgeURL, mode string) (*HandoffEnvelope, error) {
+	if mode == "" {
+		mode = "hydrate"
+	}
+	snap, err := h.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	signed, err := SignSnapshot(snap, secret)
+	if err != nil {
+		return nil, err
+	}
+	return &HandoffEnvelope{
+		Version:   1,
+		BundleURL: bundleURL,
+		Snapshot:  base64.StdEncoding.EncodeToString(signed),
+		BridgeURL: bridgeURL,
+		Mode:      mode,
+	}, nil
+}
+
+// HandleBridgeBatch dispatches `yuai-wire/v1` bridge requests against registered sources.
+func (h *Host) HandleBridgeBatch(requests []BridgeRequest) BridgeBatchResponse {
+	responses := make([]BridgeResponse, 0, len(requests))
+	for _, req := range requests {
+		args := req.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		switch req.Op {
+		case "subscribe", "refresh":
+			var fn Handler
+			if src := h.sources[req.Source]; src != nil {
+				if req.Kind == "stream" {
+					fn = src.Streams[req.Query]
+					if fn == nil {
+						fn = src.Queries[req.Query]
+					}
+				} else {
+					fn = src.Queries[req.Query]
+					if fn == nil {
+						fn = src.Streams[req.Query]
+					}
+				}
+			}
+			if fn == nil {
+				responses = append(responses, BridgeResponse{
+					Type:     "data_result",
+					DemandID: req.DemandID,
+					Ok:       false,
+					Value:    fmt.Sprintf("Unbound query %s.%s", req.Source, req.Query),
+				})
+				continue
+			}
+			res, err := fn(args)
+			if err != nil {
+				responses = append(responses, BridgeResponse{
+					Type:     "data_result",
+					DemandID: req.DemandID,
+					Ok:       false,
+					Value:    err.Error(),
+				})
+			} else {
+				responses = append(responses, BridgeResponse{
+					Type:     "data_result",
+					DemandID: req.DemandID,
+					Ok:       true,
+					Value:    res,
+				})
+			}
+		case "command":
+			var fn Handler
+			if src := h.sources[req.Source]; src != nil {
+				fn = src.Commands[req.Command]
+			}
+			if fn == nil {
+				responses = append(responses, BridgeResponse{
+					Type:      "command_result",
+					CommandID: req.CommandID,
+					Ok:        false,
+					Value:     fmt.Sprintf("Unbound command %s.%s", req.Source, req.Command),
+				})
+				continue
+			}
+			res, err := fn(args)
+			if err != nil {
+				responses = append(responses, BridgeResponse{
+					Type:      "command_result",
+					CommandID: req.CommandID,
+					Ok:        false,
+					Value:     err.Error(),
+				})
+			} else {
+				responses = append(responses, BridgeResponse{
+					Type:      "command_result",
+					CommandID: req.CommandID,
+					Ok:        true,
+					Value:     res,
+				})
+			}
+		}
+	}
+	return BridgeBatchResponse{Responses: responses}
+}
+
+// HandleBridgeBatchJSON accepts either `{"requests":[...]}` or `[...]` JSON
+// and returns marshaled `{"responses":[...]}` JSON.
+func (h *Host) HandleBridgeBatchJSON(payload []byte) ([]byte, error) {
+	trimmed := strings.TrimSpace(string(payload))
+	var reqs []BridgeRequest
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &reqs); err != nil {
+			return nil, err
+		}
+	} else {
+		var env BridgeBatchRequest
+		if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+			return nil, err
+		}
+		reqs = env.Requests
+	}
+	return json.Marshal(h.HandleBridgeBatch(reqs))
 }
 
 func (h *Host) dispatchRaw(inputJSON string) string {

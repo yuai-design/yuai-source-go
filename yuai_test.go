@@ -1,6 +1,8 @@
 package yuai
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -103,5 +105,47 @@ component Main {
 	verified, err := VerifySnapshot(signed, []byte("secret-key"))
 	if err != nil || len(verified) != len(snap) {
 		t.Fatalf("VerifySnapshot failed: %v", err)
+	}
+
+	env, err := host.Handoff([]byte("secret-key"), "/assets/app.ybc", "/_yuai/bridge", "")
+	if err != nil {
+		t.Fatalf("Handoff failed: %v", err)
+	}
+	if env.Version != 1 || env.BundleURL != "/assets/app.ybc" || env.BridgeURL != "/_yuai/bridge" || env.Mode != "hydrate" {
+		t.Fatalf("unexpected handoff envelope: %+v", env)
+	}
+	decodedSigned, err := base64.StdEncoding.DecodeString(env.Snapshot)
+	if err != nil {
+		t.Fatalf("base64 decode failed: %v", err)
+	}
+	if _, err := VerifySnapshot(decodedSigned, []byte("secret-key")); err != nil {
+		t.Fatalf("VerifySnapshot on handoff failed: %v", err)
+	}
+
+	reqJSON := `{"requests":[` +
+		`{"op":"subscribe","demand_id":"d-1","source":"Greeter","query":"greeting","args":{"name":"Client"}},` +
+		`{"op":"command","command_id":7,"source":"Greeter","command":"rename","args":{"next":"Wire"}},` +
+		`{"op":"refresh","demand_id":"d-1","source":"Greeter","query":"greeting","args":{"name":"Client"}},` +
+		`{"op":"unsubscribe","demand_id":"d-1"}` +
+		`]}`
+	respJSON, err := host.HandleBridgeBatchJSON([]byte(reqJSON))
+	if err != nil {
+		t.Fatalf("HandleBridgeBatchJSON failed: %v", err)
+	}
+	var batchResp BridgeBatchResponse
+	if err := json.Unmarshal(respJSON, &batchResp); err != nil {
+		t.Fatalf("unmarshal bridge response failed: %v", err)
+	}
+	if len(batchResp.Responses) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(batchResp.Responses), string(respJSON))
+	}
+	if batchResp.Responses[0].Type != "data_result" || !batchResp.Responses[0].Ok || batchResp.Responses[0].Value != "Hi Gopher Client" {
+		t.Fatalf("unexpected response[0]: %+v", batchResp.Responses[0])
+	}
+	if batchResp.Responses[1].Type != "command_result" || batchResp.Responses[1].CommandID != 7 || !batchResp.Responses[1].Ok || batchResp.Responses[1].Value != "Hi Wire" {
+		t.Fatalf("unexpected response[1]: %+v", batchResp.Responses[1])
+	}
+	if batchResp.Responses[2].Type != "data_result" || !batchResp.Responses[2].Ok || batchResp.Responses[2].Value != "Hi Wire Client" {
+		t.Fatalf("unexpected response[2]: %+v", batchResp.Responses[2])
 	}
 }
