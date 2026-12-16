@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -279,6 +280,19 @@ func (h *Host) SendHostEvent(listenerID string, payload any) error {
 	})
 }
 
+// PushStreamDelta dispatches a `stream_delta` input event to the local VM.
+func (h *Host) PushStreamDelta(demandID, op string, value any) error {
+	if op == "" {
+		op = "delta"
+	}
+	return h.dispatchMap(map[string]any{
+		"type":      "stream_delta",
+		"demand_id": demandID,
+		"op":        op,
+		"value":     value,
+	})
+}
+
 func (h *Host) SetTarget(target Target) error {
 	if h.vm == nil {
 		return errors.New("host closed")
@@ -357,11 +371,92 @@ type BridgeBatchRequest struct {
 
 // BridgeResponse represents a single `yuai-wire/v1` Source Bridge response event.
 type BridgeResponse struct {
-	Type      string `json:"type"`
-	DemandID  string `json:"demand_id,omitempty"`
-	CommandID uint32 `json:"command_id,omitempty"`
-	Ok        bool   `json:"ok"`
-	Value     any    `json:"value"`
+	Type      string   `json:"type"`
+	DemandID  string   `json:"demand_id,omitempty"`
+	Op        string   `json:"op,omitempty"`
+	CommandID uint32   `json:"command_id,omitempty"`
+	Ok        bool     `json:"ok"`
+	Value     any      `json:"value"`
+	Demands   []string `json:"demands,omitempty"`
+}
+
+// FormatSSEFrame encodes a `BridgeResponse` as an SSE frame (`event: yuai`).
+func FormatSSEFrame(resp BridgeResponse) (string, error) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("event: yuai\ndata: %s\n\n", string(b)), nil
+}
+
+// StreamHub is a thread-safe broadcast hub for real-time `BridgeResponse` push streaming.
+type StreamHub struct {
+	mu      sync.Mutex
+	nextID  uint64
+	clients map[uint64]chan BridgeResponse
+}
+
+// NewStreamHub creates a new StreamHub.
+func NewStreamHub() *StreamHub {
+	return &StreamHub{
+		clients: make(map[uint64]chan BridgeResponse),
+	}
+}
+
+// Subscribe registers a new client and returns its ID and receive-only channel.
+func (hub *StreamHub) Subscribe() (uint64, <-chan BridgeResponse) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.nextID++
+	id := hub.nextID
+	ch := make(chan BridgeResponse, 64)
+	hub.clients[id] = ch
+	return id, ch
+}
+
+// Unsubscribe removes a client and closes its channel.
+func (hub *StreamHub) Unsubscribe(id uint64) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if ch, ok := hub.clients[id]; ok {
+		delete(hub.clients, id)
+		close(ch)
+	}
+}
+
+func (hub *StreamHub) broadcast(resp BridgeResponse) int {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	delivered := 0
+	for _, ch := range hub.clients {
+		select {
+		case ch <- resp:
+			delivered++
+		default:
+		}
+	}
+	return delivered
+}
+
+// PushStreamDelta broadcasts a `stream_delta` response to all subscribed clients.
+func (hub *StreamHub) PushStreamDelta(demandID, op string, value any) int {
+	if op == "" {
+		op = "delta"
+	}
+	return hub.broadcast(BridgeResponse{
+		Type:     "stream_delta",
+		DemandID: demandID,
+		Op:       op,
+		Value:    value,
+	})
+}
+
+// Invalidate broadcasts an `invalidate` response to all subscribed clients.
+func (hub *StreamHub) Invalidate(demands []string) int {
+	return hub.broadcast(BridgeResponse{
+		Type:    "invalidate",
+		Demands: demands,
+	})
 }
 
 // BridgeBatchResponse wraps a batch of `BridgeResponse` items.

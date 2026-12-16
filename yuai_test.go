@@ -148,4 +148,43 @@ component Main {
 	if batchResp.Responses[2].Type != "data_result" || !batchResp.Responses[2].Ok || batchResp.Responses[2].Value != "Hi Wire Client" {
 		t.Fatalf("unexpected response[2]: %+v", batchResp.Responses[2])
 	}
+
+	// Real-time push streaming: PushStreamDelta, FormatSSEFrame, StreamHub
+	if err := host.PushStreamDelta("d-1", "append", map[string]any{"msg": "live"}); err != nil {
+		t.Fatalf("PushStreamDelta failed: %v", err)
+	}
+
+	hub := NewStreamHub()
+	id1, ch1 := hub.Subscribe()
+	id2, ch2 := hub.Subscribe()
+
+	if n := hub.PushStreamDelta("d-1", "append", "hello"); n != 2 {
+		t.Fatalf("expected 2 deliveries, got %d", n)
+	}
+	msg1 := <-ch1
+	msg2 := <-ch2
+	if msg1.Type != "stream_delta" || msg1.DemandID != "d-1" || msg1.Op != "append" || msg1.Value != "hello" {
+		t.Fatalf("unexpected stream_delta msg: %+v", msg1)
+	}
+	if msg2.Type != "stream_delta" {
+		t.Fatalf("unexpected msg2: %+v", msg2)
+	}
+
+	sse, err := FormatSSEFrame(msg1)
+	if err != nil {
+		t.Fatalf("FormatSSEFrame failed: %v", err)
+	}
+	if !strings.HasPrefix(sse, "event: yuai\ndata: ") || !strings.HasSuffix(sse, "\n\n") {
+		t.Fatalf("unexpected SSE frame: %q", sse)
+	}
+
+	hub.Unsubscribe(id2)
+	if n := hub.Invalidate([]string{"d-1", "d-2"}); n != 1 {
+		t.Fatalf("expected 1 delivery after unsubscribe, got %d", n)
+	}
+	inv := <-ch1
+	if inv.Type != "invalidate" || len(inv.Demands) != 2 || inv.Demands[0] != "d-1" {
+		t.Fatalf("unexpected invalidate msg: %+v", inv)
+	}
+	hub.Unsubscribe(id1)
 }
