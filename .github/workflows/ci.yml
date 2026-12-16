@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout yuai-source-go
+        uses: actions/checkout@v4
+        with:
+          path: yuai-source-go
+
+      - name: Checkout yuai
+        uses: actions/checkout@v4
+        with:
+          repository: yuai-design/yuai
+          path: yuai
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build libyuai
+        run: cargo build --release --manifest-path yuai/Cargo.toml
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: yuai-source-go/go.mod
+
+      - name: Run smoke tests
+        working-directory: yuai-source-go
+        env:
+          CGO_LDFLAGS: -L${{ github.workspace }}/yuai/target/release -lyuai -Wl,-rpath,${{ github.workspace }}/yuai/target/release
+        run: go test -v ./...
