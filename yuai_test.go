@@ -35,6 +35,7 @@ func findTagID(nodes []Node, tag string) (uint32, bool) {
 
 func TestEndToEndGoSourceHostAndSigning(t *testing.T) {
 	src := `
+use generic.*
 source Greeter {
   query greeting(name: String) : String
   command rename(next: String) : Result(String, String) invalidates [greeting]
